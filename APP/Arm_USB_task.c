@@ -47,6 +47,7 @@
 #include "arm_output.h"
 #include "can_health.h"
 #include "motor_encoding.h"
+#include "arm_torque_ff_config.h"
 
 #ifdef configTICK_RATE_HZ
 typedef char ArmUsbRequires1kHzTick[(configTICK_RATE_HZ == 1000U) ? 1 : -1];  // 编译期断言：把 tick 当毫秒用，tick 频率不是 1 kHz 时数组长度为 -1，编译直接失败
@@ -81,6 +82,7 @@ typedef struct
 {
     uint8_t  enabled;  // 1 = 本会话已收到 ENABLE，PC 控制的总闸
     uint8_t  command_valid;  // 1 = 持有未过期、可用的 POSITION_CMD 目标
+    uint8_t  release_requested; // 显式 ENABLE=0 要求 PC 模式撤掉保持力
     uint16_t fault_code;  // 锁存故障位（见 arm_usb_protocol.h），成功 ENABLE 时清零
     uint32_t gen;                   /* session the enable belongs to */
     uint32_t last_rx_ms;            /* any valid frame               */
@@ -91,6 +93,7 @@ typedef struct
     uint32_t offset_creep_ms;       /* last drift adjustment          */
     float    target_rad[ARM_PROTO_JOINT_NUM];  // 目标位置（rad），由 position_urad 除以 1e6 得到
     float velocity_limit[ARM_PROTO_JOINT_NUM];  // 每关节速度上限（rad/s），0 已换成固件默认值 ARM_PC_VMAX_RAD_S
+    float torque_ff_nm[ARM_PROTO_JOINT_NUM];  // 电机侧前馈力矩（N·m），门控关闭时始终为零
 } PcControl_t;
 
 static PcControl_t pc;              /* guarded by a critical section */
@@ -129,6 +132,9 @@ static const float joint_min[ARM_PROTO_JOINT_NUM] = {
     J1_Min_position, J2_Min_position, J3_Min_position, J4_Min_position,
     J5_Min_position, J6_Min_position, Grip_Min_position
 };
+#if PC_TORQUE_FF_ENABLE
+static const float pc_torque_ff_limits_nm[6] = PC_TORQUE_FF_LIMITS_NM;
+#endif
 
 /* ------------------------------------------------------------- helpers */
 
@@ -190,6 +196,10 @@ static void disable_locked(void)
 {
     pc.enabled       = 0U;
     pc.command_valid = 0U;
+    for (uint8_t i = 0; i < ARM_PROTO_JOINT_NUM; i++)
+    {
+        pc.torque_ff_nm[i] = 0.0f;
+    }
 }
 
 /* Bit i set when joint i has fed back within ARM_USB_FEEDBACK_TIMEOUT_MS.
@@ -244,14 +254,20 @@ static uint8_t handle_position_cmd(const ArmFrameHeader_t *hdr, const uint8_t *p
 {
     ArmPositionCommand_t cmd;
     float target[ARM_PROTO_JOINT_NUM];
+    float torque_ff_nm[ARM_PROTO_JOINT_NUM] = {0.0f};
     uint8_t result = ARM_ACK_OK;
 
-    if (hdr->payload_len != ARM_POS_CMD_PAYLOAD_SIZE)  // 长度必须恰好 64 B，否则整帧拒绝
+    if (hdr->payload_len != ARM_POS_CMD_PAYLOAD_SIZE)  // V3 长度必须恰好 92 B，否则整帧拒绝
     {
         return ARM_ACK_BAD_LENGTH;
     }
 
     arm_proto_decode_position_cmd(payload, &cmd);  // 解码到栈上：本段在锁外，不碰共享状态
+
+    if (cmd.enable > 1U || cmd.torque_ff_mNm[6] != 0)
+    {
+        return ARM_ACK_BAD_VALUE;
+    }
 
     /* Reject the whole command if one joint is outside its limits:
        clamping one joint of a trajectory point distorts the path. */
@@ -263,6 +279,17 @@ static uint8_t handle_position_cmd(const ArmFrameHeader_t *hdr, const uint8_t *p
         {
             return ARM_ACK_OUT_OF_RANGE;  // 越限即整条拒绝：单关节限幅会把轨迹点拉变形
         }
+#if PC_TORQUE_FF_ENABLE
+        if (i < 6U)
+        {
+            torque_ff_nm[i] = (float)cmd.torque_ff_mNm[i] / ARM_MNM_PER_NM;
+            if (!isfinite(pc_torque_ff_limits_nm[i]) || pc_torque_ff_limits_nm[i] < 0.0f ||
+                fabsf(torque_ff_nm[i]) > pc_torque_ff_limits_nm[i])
+            {
+                return ARM_ACK_OUT_OF_RANGE;
+            }
+        }
+#endif
     }
 
     uint32_t valid_ms = cmd.valid_time_ms;
@@ -323,6 +350,10 @@ static uint8_t handle_position_cmd(const ArmFrameHeader_t *hdr, const uint8_t *p
         else if (!cmd.enable)
         {
             pc.command_valid = 0U;  /* host asks to hold: drop the target */
+            for (uint8_t i = 0; i < ARM_PROTO_JOINT_NUM; i++)
+            {
+                pc.torque_ff_nm[i] = 0.0f;
+            }
         }
         else
         {
@@ -331,6 +362,7 @@ static uint8_t handle_position_cmd(const ArmFrameHeader_t *hdr, const uint8_t *p
                 pc.target_rad[i] = target[i];
                 pc.velocity_limit[i] = cmd.velocity_limit_urad_s[i] == 0 ? ARM_PC_VMAX_RAD_S :
                     fminf(ARM_PC_VMAX_RAD_S, arm_proto_urad_to_rad(cmd.velocity_limit_urad_s[i]));  // 0 表示用固件默认限速；正数取与固件上限的较小值
+                pc.torque_ff_nm[i] = torque_ff_nm[i];
             }
             /* Valid time counts from the host send time, as far as the
                offset estimate can tell. */
@@ -371,6 +403,7 @@ static uint8_t handle_enable(const ArmFrameHeader_t *hdr, const uint8_t *payload
     else if (payload[0] == 0U)
     {
         disable_locked();
+        pc.release_requested = 1U;
     }
     /* 遥控开关不在 PC 模式时拒绝 ENABLE：Arm_L_Task 在离开该模式时已断过使能，
        这里堵住另一条会留下陈旧使能的路径。 */
@@ -390,6 +423,7 @@ static uint8_t handle_enable(const ArmFrameHeader_t *hdr, const uint8_t *payload
     {
         pc.enabled       = 1U;  // 通过全部检查：打开总闸
         pc.command_valid = 0U;      /* a fresh POSITION_CMD is required */
+        pc.release_requested = 0U;
         pc.gen           = gen;  // 绑定当前会话代号：旧连接的指令在新会话里一律 NOT_ENABLED
         pc.has_last_cmd  = 0U;      /* new host timeline */
         pc.fault_code    = 0U;      /* ENABLE acknowledges the old faults */
@@ -677,6 +711,10 @@ static void check_timeouts(uint32_t now_ms)
     if (pc.command_valid && time_reached(now_ms, pc.cmd_expire_ms))
     {
         pc.command_valid = 0U;
+        for (uint8_t i = 0; i < ARM_PROTO_JOINT_NUM; i++)
+        {
+            pc.torque_ff_nm[i] = 0.0f;
+        }
     }
     taskEXIT_CRITICAL();
 
@@ -749,13 +787,13 @@ static void fill_state(ArmStatePayload_t *s, uint32_t now_ms)
     }
 }
 
-/* Optional diagnostic extension; STATE v2 remains exactly 138 bytes. */
+/* Optional diagnostic extension; protocol v3 STATE remains 138 bytes. */
 /* 小端写 4 字节：诊断帧不走 put_u32，避免与协议层的字节序约定耦合。 */
 static void diag_u32(uint8_t *p, uint32_t value)
 {
     for (unsigned i=0; i<4; ++i) p[i]=(uint8_t)(value >> (i*8U));
 }
-/* 填充 DIAGNOSTIC 载荷（自定义格式，不属于 STATE v2）。
+/* 填充 DIAGNOSTIC 载荷（自定义格式，不属于 STATE 载荷）。
    参数：p 输出缓冲；now 当前毫秒。
    返回：载荷长度（页 0 = 90 B，页 1 = 160 B，都不超过 ARM_PROTO_MAX_PAYLOAD）。
    页 0：3 条 CAN 总线健康，每条 28 B；页 1：7 个关节发送诊断，每个 22 B。
@@ -911,6 +949,7 @@ void Arm_USB_Init(void)
     taskENTER_CRITICAL();
     disable_locked();
     pc.fault_code   = 0U;
+    pc.release_requested = 0U;
     pc.has_last_cmd = 0U;
     pc.gen          = 0U;
     task_gen        = session_gen;
@@ -975,15 +1014,34 @@ uint8_t Arm_USB_PC_Enabled(void)
     return on;
 }
 
+/* 显式 ENABLE=0 与链路故障区分开。控制器停用时主机发送该帧，Arm_L_Task
+   可撤掉 PC 模式的 PD 保持力。USB/CAN 故障仍走原有位置保持路径，避免通信故障
+   直接导致机械臂失去支撑。成功 ENABLE 会清除此请求。 */
+uint8_t Arm_USB_PC_ReleaseRequested(void)
+{
+    uint8_t requested;
+
+    taskENTER_CRITICAL();
+    requested = pc.release_requested;
+    taskEXIT_CRITICAL();
+    return requested;
+}
+
 /* 取 PC 关节目标（rad），供 Arm_L_Task 每周期调用。
    参数：target_rad[7] 输出；vmax[7] 可为 NULL，非 NULL 时输出速度上限。
    返回：1 = 目标有效并已拷出；0 = 条件不满足，输出数组不动。
    上下文：任务上下文，内部进临界区做一致性快照。 */
-uint8_t Arm_USB_Get_PC_Command(float target_rad[ARM_PROTO_JOINT_NUM], float vmax[ARM_PROTO_JOINT_NUM])
+uint8_t Arm_USB_Get_PC_Command_FF(float target_rad[ARM_PROTO_JOINT_NUM],
+                                  float vmax[ARM_PROTO_JOINT_NUM],
+                                  float torque_ff_nm[ARM_PROTO_JOINT_NUM])
 {
     uint8_t ok;
     uint32_t now_ms = (uint32_t)xTaskGetTickCount();  // tick 当毫秒用（见文件头的编译期断言）
 
+    if (torque_ff_nm != 0)
+    {
+        for (uint8_t i = 0; i < ARM_PROTO_JOINT_NUM; i++) torque_ff_nm[i] = 0.0f;
+    }
     if (target_rad == 0)
     {
         return 0U;
@@ -1006,11 +1064,18 @@ uint8_t Arm_USB_Get_PC_Command(float target_rad[ARM_PROTO_JOINT_NUM], float vmax
         {
             target_rad[i] = pc.target_rad[i];  // 拷出快照，调用方拿到的是一致的一组目标
             if (vmax) vmax[i] = pc.velocity_limit[i];
+            if (torque_ff_nm) torque_ff_nm[i] = pc.torque_ff_nm[i];
         }
     }
     taskEXIT_CRITICAL();
 
     return ok;
+}
+
+/* Legacy target/velocity API. New torque-aware callers use the same atomic snapshot. */
+uint8_t Arm_USB_Get_PC_Command(float target_rad[ARM_PROTO_JOINT_NUM], float vmax[ARM_PROTO_JOINT_NUM])
+{
+    return Arm_USB_Get_PC_Command_FF(target_rad, vmax, 0);
 }
 
 /* FreeRTOS 任务入口（由 Core/Src/freertos.c 创建）。

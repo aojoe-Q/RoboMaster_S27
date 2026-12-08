@@ -24,9 +24,9 @@ static enum { PC_READ_ONLY, PC_TRACKING, PC_HOLDING } pc_phase = PC_READ_ONLY;
 
 | 阶段 | 怎么进 | 每拍做什么 | 怎么出 |
 |---|---|---|---|
-| `PC_READ_ONLY` | 切入 PC 模式，或从保持态重新进入 | 7 轴 `torque = 0`；没有有效目标就调 `Arm_Powerless()` 后直接 `return`——不写 PD 增益、不写位置目标 | 收到首条有效目标 → `PC_TRACKING` |
-| `PC_TRACKING` | 首次拿到有效目标 | 写 PD 增益；第一拍用实测位置重置插补器；之后按 `vmax` / `amax` 逐关节插补，写 `send_set` | 目标失效（超时 / USB 断开 / CAN 反馈丢失）→ `PC_HOLDING` |
-| `PC_HOLDING` | 跟随后目标失效 | 失效第一拍锁存七轴当前位置，之后每拍都发这组位置，不再插补 | 目标恢复 → `PC_TRACKING`；或遥控器重进 PC 模式 → `PC_READ_ONLY` |
+| `PC_READ_ONLY` | 切入 PC 模式且尚未 ENABLE，或收到 ENABLE=0 | 7 轴 `torque = 0`，调用 `Arm_Powerless()` | 成功 ENABLE → 在反馈位置建立保持；有效目标 → `PC_TRACKING` |
+| `PC_TRACKING` | 收到有效位置目标 | 写 PD 增益；首次接管时以实测位置重置插补器；之后按 `vmax` / `amax` 逐关节插补，写 `send_set` | 目标失效或链路故障 → `PC_HOLDING`；显式 ENABLE=0 → `PC_READ_ONLY` |
+| `PC_HOLDING` | ENABLE 后等待首条目标，或跟随后目标失效 | 等待目标时锁存 ENABLE 时的实测位置；通信故障时锁存失效瞬间位置；保持 PD，不因第一帧目标而从零增益突然切入 | 有效目标 → `PC_TRACKING`；显式 ENABLE=0 → `PC_READ_ONLY` |
 
 "重新进入只读无力"的操作路径：先用支架托住机械臂 → 遥控器切"双下无力" → 再切回"双上 PC"。这样会重新调用 `Arm_PC_Control_Enter()`，把状态机打回 `PC_READ_ONLY`。
 
@@ -43,7 +43,8 @@ static enum { PC_READ_ONLY, PC_TRACKING, PC_HOLDING } pc_phase = PC_READ_ONLY;
 
 | 文件 | 改动 |
 |---|---|
-| `APP/Arm_L_task.c` | 三阶段状态机、摇杆映射、夹爪条件（净 +36 行 / −31 行） |
+| `APP/Arm_L_task.c` | PC 首目标前保持切换、显式释放力矩、摇杆映射、夹爪条件 |
+| `APP/Arm_USB_task.c` | 区分 ENABLE=0 的操作者释放与通信故障保持 |
 | `tools/selftest/pc_mode_selftest.c` | 新增，76 行，四段断言：只读 → 接管 → 保持 → 重进只读 |
 | `tools/selftest/run_regression_selftest.py` | 增加 `--pc-only` 开关与 pc_mode 用例；修正 `TAKE_POSE_1` / `Arm_L_Movement_J1_J4` 等改名后失配的函数名 |
 | `tools/selftest/arm_mode_selftest.c` | 同步改名：`Arm_L_Movement_J1_J4()` → `ARM_rc()` |
@@ -54,7 +55,7 @@ static enum { PC_READ_ONLY, PC_TRACKING, PC_HOLDING } pc_phase = PC_READ_ONLY;
 |---|---|
 | `APP/Arm_L_task.c:1160` | `pc_phase` 定义与初值 `PC_READ_ONLY` |
 | `APP/Arm_L_task.c:1168` | `Arm_PC_Control_Enter()`：置 `PC_READ_ONLY`，重置时间基准 |
-| `APP/Arm_L_task.c:1181` | `Arm_PC_Control()`：取目标 → 清零力矩 → 只读则撤力返回 → 否则 PD 增益 + 插补 / 保持 |
+| `APP/Arm_L_task.c` | `Arm_PC_Control()`：启用后先在实测位置保持，再插补接管首个目标；显式 ENABLE=0 撤掉增益 |
 | `APP/Arm_L_task.c:288` | `use_grip_torque`（排除 PC 模式） |
 | `APP/Arm_L_task.c:837` | `ARM_RC` 摇杆映射 |
 | `APP/arm_motion.h:16-18` | 插补上限：`ARM_PC_VMAX_RAD_S 0.5`、`ARM_PC_AMAX_RAD_S2 1.0`、`ARM_PC_DT_MAX_S 0.016` |
@@ -83,7 +84,7 @@ uart: OK (alternating frames, partial/oversize rejection, overflow recovery)
 REGRESSION SELFTEST OK
 ```
 
-`pc_mode` 用例断言的是四件事：只读阶段下发 `kp = kd = torque = 0` 且位置等于实测；接管首拍位移小于 1 mrad 且 `kp > 0`、`torque = 0`；丢目标后位置锁死不再跟随；`Arm_PC_Control_Enter()` 后再回只读无力。
+`pc_mode` 用例覆盖只读无力阶段、ENABLE 后先在实测位置建立 PD 保持、首个位置目标以插补接管、丢目标后锁存位置，以及显式 ENABLE=0 撤掉 PC 保持增益。通信故障仍使用位置保持路径。重新进入 PC 模式后必须重新 ENABLE。
 
 **这只能证明逻辑自洽，不能替代上车。**
 

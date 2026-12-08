@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    arm_usb_protocol.h
-  * @brief   Wire format of the arm <-> ROS2 USB CDC link, version 2.
+  * @brief   Wire format of the arm <-> ROS2 USB CDC link, version 3.
   *
   * Every field is little endian and written byte by byte by the helpers in
   * arm_usb_protocol.c, so the C struct layout never reaches the wire.
@@ -29,7 +29,7 @@
  *
  * 帧结构（共 12 + N 字节，全部小端）：
  *   偏移  0 : SOF = 0xA5         解析器逐字节搜索它做重同步
- *   偏移  1 : version = 0x02     版本不符直接拒绝，不做版本协商
+ *   偏移  1 : version = 0x03     版本不符直接拒绝，不做版本协商
  *   偏移  2 : type               ArmMsgType_t
  *   偏移  3 : sequence           每个发送方独立自增，8 位回绕
  *   偏移  4 : payload_len u16    <= ARM_PROTO_MAX_PAYLOAD(160)
@@ -47,7 +47,7 @@
 #include <stdint.h>
 
 #define ARM_PROTO_SOF               0xA5U  // 帧起始字节；载荷里偶然出现 0xA5 时靠长度 + CRC 校验剔除
-#define ARM_PROTO_VERSION           0x02U  // 协议版本；版本不符回 ARM_ACK_BAD_VERSION
+#define ARM_PROTO_VERSION           0x03U  // 协议版本；版本不符回 ARM_ACK_BAD_VERSION
 #define ARM_PROTO_HEADER_SIZE       10U  // 10 B = 1 + 1 + 1 + 1 + 2 + 4
 #define ARM_PROTO_CRC_SIZE          2U  // 2 B，低字节在前
 #define ARM_PROTO_OVERHEAD          (ARM_PROTO_HEADER_SIZE + ARM_PROTO_CRC_SIZE)  // 12 B：不含 payload 的固定开销
@@ -59,8 +59,8 @@
 /* 消息类型与方向：
  *   0x01 STATE        MCU -> PC，每个任务周期一帧（100 Hz）
  *   0x02 POSITION_CMD PC  -> MCU，7 关节目标位置（µrad）+ 时戳 + 有效期
- *   0x03 ENABLE       PC  -> MCU，4 B，payload[0] = 1 使能 / 0 撤销
- *   0x04 STOP         PC  -> MCU，0 B，断使能并丢目标
+ *   0x03 ENABLE       PC  -> MCU，4 B，payload[0] = 1 使能 / 0 撤销并释放 PC 保持力
+ *   0x04 STOP         PC  -> MCU，0 B，撤销 PC 目标（链路故障保护继续保持位置）
  *   0x05 HEARTBEAT    PC  -> MCU，0 B，只为刷新链路活跃时间
  *   0x06 ACK          MCU -> PC，4 B，应答类型 + 序号 + 结果
  *   0x07 FAULT        MCU -> PC，4 B，故障位变化时主动上报
@@ -119,7 +119,7 @@ typedef enum
 /* ACK.result */
 /* ACK.result 取值（ROS2 侧据此决定重发还是报警）：
  *   0x00 OK            成功
- *   0x01 BAD_LENGTH    payload_len 与该类型不符（如 POSITION_CMD 不是 64 B）
+ *   0x01 BAD_LENGTH    payload_len 与该类型不符（POSITION_CMD 必须为 92 B）
  *   0x02 BAD_VERSION   版本号不是 ARM_PROTO_VERSION
  *   0x03 NOT_ENABLED   本会话尚未 ENABLE，或 ENABLE 属于旧会话
  *   0x04 OUT_OF_RANGE  任一关节越限 —— 整条指令拒绝，不做单关节限幅
@@ -128,7 +128,7 @@ typedef enum
  *   0x07 STALE         时戳不新于上一条，或排队时间超过 valid_time_ms
  *   0x08 NOT_READY     ENABLE 被拒：Arm_L_Init 未完成或有关节反馈过期
  *   0x09 NO_SESSION    解析期间 USB 会话代号已变（复位/挂起插入）
- *   0x0A WRONG_MODE    ENABLE 被拒：遥控开关不在 PC 模式（arm_mode != 10）
+ *   0x0A WRONG_MODE    ENABLE 被拒：遥控开关不在 PC 模式（arm_mode != 9）
  */
 typedef enum
 {
@@ -145,14 +145,14 @@ typedef enum
                                        joint has no fresh feedback          */
     ARM_ACK_NO_SESSION   = 0x09,    /* USB session changed while parsing   */
     ARM_ACK_WRONG_MODE   = 0x0A     /* ENABLE refused: the RC switch is not
-                                       in PC mode (arm_mode != 10)         */
+                                       in PC mode (arm_mode != 9)          */
 } ArmAckResult_t;
 
 /* 载荷布局（小端、连续、无填充）：
  *
  *  STATE 138 B：
  *    off   0  u32 timestamp_ms        固件本地毫秒时基
- *    off   4  u8  arm_mode            ArmData.ArmMode 原值，10 = PC 控制
+ *    off   4  u8  arm_mode            ArmData.ArmMode 原值，9 = PC 控制
  *    off   5  u8  system_state        ArmSystemState_t
  *    off   6  u16 fault_code          锁存故障位
  *    off   8  u8  flags               当前存在的状态位图
@@ -164,13 +164,14 @@ typedef enum
  *    off  82  i32 torque_mNm[7]
  *    off 110  i32 target_position_urad[7]
  *
- *  POSITION_CMD 64 B：
+ *  POSITION_CMD 92 B：
  *    off   0  u32 command_timestamp_ms  主机单调毫秒，必须严格递增
  *    off   4  u16 valid_time_ms         固件夹到 10..300 ms
  *    off   6  u8  enable                0 = 保持当前姿态
  *    off   7  u8  reserved
  *    off   8  i32 position_urad[7]
  *    off  36  i32 velocity_limit_urad_s[7]  负值非法，0 = 固件默认
+ *    off  64  i32 torque_ff_mNm[7]          joint8 必须为 0，力矩门控默认关闭
  *
  *  ENABLE 4 B：enable + 3 B 保留；STOP / HEARTBEAT 0 B；
  *  ACK 4 B：被应答类型、被应答序号、结果、保留；
@@ -185,11 +186,12 @@ typedef enum
  *     (one motor feedback snapshot),
  *   target_position_urad i32[7]  (ArmData.Jn.send_set)
  *
- * POSITION_CMD (64 B)
+ * POSITION_CMD (92 B)
  *   command_timestamp_ms u32  host monotonic ms, strictly increasing,
  *   valid_time_ms u16, enable u8, reserved u8,
- *   position_urad i32[7], velocity_limit_urad_s i32[7]: signed little-endian; negative is invalid,
- *   0 = firmware default, positive = cruise limit capped by firmware.
+ *   position_urad i32[7], velocity_limit_urad_s i32[7], torque_ff_mNm i32[7]:
+ *   signed little-endian; negative velocity limits are invalid, 0 = firmware
+ *   default. torque_ff_mNm is motor-side feed-forward torque; joint8 must be 0.
  *   Limit reductions brake within the firmware acceleration limit.
  *
  * ENABLE 4 B: enable u8, reserved u8[3]       STOP / HEARTBEAT: 0 B
@@ -197,7 +199,7 @@ typedef enum
  * FAULT  4 B: fault_code u16, system_state u8, reserved
  */
 #define ARM_STATE_PAYLOAD_SIZE      138U  // 138 B = 4+1+1+2+1+1+2 + 7×2 + 7×4×4
-#define ARM_POS_CMD_PAYLOAD_SIZE    64U  // 64 B = 4+2+1+1 + 7×4 + 7×4
+#define ARM_POS_CMD_PAYLOAD_SIZE    92U  // 92 B = 4+2+1+1 + 7×4 + 7×4 + 7×4
 #define ARM_ENABLE_PAYLOAD_SIZE     4U  // 4 B：enable + 3 B 保留
 #define ARM_ACK_PAYLOAD_SIZE        4U  // 4 B：类型、序号、结果、保留
 #define ARM_FAULT_PAYLOAD_SIZE      4U  // 4 B：故障码、系统状态、保留
@@ -234,6 +236,7 @@ typedef struct
     uint8_t  enable;  // 0 = 保持当前姿态（撤销目标），1 = 跟踪 position_urad
     int32_t  position_urad[ARM_PROTO_JOINT_NUM];  // 7 关节目标位置（µrad）
     int32_t  velocity_limit_urad_s[ARM_PROTO_JOINT_NUM];  // 每关节速度上限（µrad/s）：0 = 固件默认，正数取与固件上限的较小值
+    int32_t  torque_ff_mNm[ARM_PROTO_JOINT_NUM];  // 电机侧前馈力矩（mN·m）；joint8 必须为 0
 } ArmPositionCommand_t;
 
 /* 解析后的帧头（10 B 的解码结果）。sof 由调用方先行校验，parse_header 不再检查。 */

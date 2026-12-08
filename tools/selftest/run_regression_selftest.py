@@ -34,12 +34,12 @@ def typedef(text, name):
     return re.search(r"typedef\s+(?:struct|enum)\s*\{[^}]*\}\s*" + name + r"\s*;", text).group()
 
 
-def run(name, parts, scenarios):
+def run(name, parts, scenarios, extra_flags=()):
     source = OUT / (name + ".c")
     source.write_text("\n".join(parts), encoding="utf-8")
     exe = OUT / (name + ".exe")
     subprocess.run([CC, "-std=c99", "-O0", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-pointer-to-int-cast", "-I", str(ROOT / "APP"),
+                    "-Wno-pointer-to-int-cast", *extra_flags, "-I", str(ROOT / "APP"),
                     str(source), "-lm", "-o", str(exe)], check=True)
     for scenario in scenarios:
         subprocess.run([str(exe), scenario], check=True, timeout=20)
@@ -58,14 +58,19 @@ pc_pre, pc_post = (HERE / "pc_mode_selftest.c").read_text().split("/* REAL_FUNCT
 pc_state = arm[arm.index("static ArmMotion pc_motion["):arm.index("void Arm_PC_Control_Enter(void)\n{")]
 pc_functions = [function(arm, name) for name in ("limitPosition", "Arm_Powerless",
                 "Arm_PrepareAndPublish", "Arm_PC_Control_Enter", "Arm_PC_Control")]
-run("pc_mode", types + [pc_pre, pc_state] + pc_functions + [pc_post], ("pc",))
+pc_parts = types + [pc_pre, pc_state] + pc_functions + [pc_post]
+run("pc_mode", pc_parts, ("pc",))
+run("pc_mode_ff", pc_parts, ("pc",), (
+    "-DPC_TORQUE_FF_ENABLE=1U",
+    "-DPC_TORQUE_FF_LIMITS_NM={0.2f,0.2f,0.2f,0.2f,0.2f,0.2f}",
+    "-DPC_TORQUE_FF_SLEW_LIMITS_NM_S={1.0f,1.0f,1.0f,1.0f,1.0f,1.0f}"))
 if sys.argv[1:] == ["--pc-only"]:
     sys.exit(0)
 parts = types + [pre, function(lib, "arm_data_ramp_init"), function(lib, "arm_ramp_calc")]
 parts += [function(arm, name) for name in ("limitPosition", "Arm_Powerless", "Arm_PrepareAndPublish",
           "TAKE_pose_1", "TAKE_pose_2", "ARM_reset", "GetArmMode", "ARM_rc", "Arm_L_Task")]
 run("arm_mode", parts + [post], ("bus_hold", "explicit", "loss", "reconnect", "grip_retry",
-                                "invalid", "debounce", "unready", "grip_limits"))
+                                "invalid", "debounce", "unready", "grip_limits", "pc_exit"))
 
 uart = read("BSP/Src/bsp_uart.c")
 remote_header = read("Components/Device/Inc/Remote_Control.h")

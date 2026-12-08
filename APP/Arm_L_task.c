@@ -1,5 +1,6 @@
 #include "arm_output.h"
 #include "arm_motion.h"
+#include "arm_torque_ff_config.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "Arm_L_task.h"
@@ -301,6 +302,12 @@ static void Arm_PrepareAndPublish(void)
         cmd.kp[i] = arm_joint_control[i]->Kp;
         cmd.kd[i] = arm_joint_control[i]->Kd;
         cmd.torque[i] = arm_joint_control[i]->torque;
+    }
+    /* Only PC tracking may publish arm-axis feed-forward torque. */
+    if (ArmData.ArmMode != ARM_MODE_PC_CONTROL || arm_output_diag.bus_inhibit ||
+        arm_output_diag.startup_failed)
+    {
+        for (uint8_t i = 0U; i < 6U; ++i) cmd.torque[i] = 0.0f;
     }
     cmd.tick_ms = now;
 
@@ -931,6 +938,13 @@ uint8_t GetArmMode(void)
         else 
         {
             Arm_USB_PC_Disarm();
+            if (previous_mode == ARM_MODE_PC_CONTROL)
+            {
+                for (uint8_t i = 0U; i < 6U; ++i)
+                {
+                    arm_joint_control[i]->torque = 0.0f;
+                }
+            }
         }
 
         previous_mode = stable;
@@ -1161,6 +1175,43 @@ void Arm_Powerless(void)
 static ArmMotion pc_motion[7];
 static uint32_t pc_last_ms;
 static enum { PC_READ_ONLY, PC_TRACKING, PC_HOLDING } pc_phase = PC_READ_ONLY;
+static float pc_torque_ff_applied[6];
+#if PC_TORQUE_FF_ENABLE
+static const float pc_torque_ff_limits_nm[6] = PC_TORQUE_FF_LIMITS_NM;
+static const float pc_torque_ff_slew_limits_nm_s[6] = PC_TORQUE_FF_SLEW_LIMITS_NM_S;
+#endif
+
+static float Arm_PC_Torque_FF_Step(uint8_t joint, float target_nm, float dt)
+{
+#if PC_TORQUE_FF_ENABLE
+    float limit_nm = pc_torque_ff_limits_nm[joint];
+    float slew_nm_s = pc_torque_ff_slew_limits_nm_s[joint];
+    if (!isfinite(limit_nm) || !isfinite(slew_nm_s) || limit_nm <= 0.0f || slew_nm_s <= 0.0f)
+    {
+        pc_torque_ff_applied[joint] = 0.0f;
+        return 0.0f;
+    }
+    else
+    {
+        if (target_nm > limit_nm) target_nm = limit_nm;
+        if (target_nm < -limit_nm) target_nm = -limit_nm;
+    }
+
+    if (!isfinite(dt) || dt < 0.0f) dt = 0.0f;
+    float max_change = slew_nm_s * dt;
+    if (!isfinite(max_change)) max_change = limit_nm * 2.0f;
+    float change = target_nm - pc_torque_ff_applied[joint];
+    if (change > max_change) change = max_change;
+    if (change < -max_change) change = -max_change;
+    pc_torque_ff_applied[joint] += change;
+    return pc_torque_ff_applied[joint];
+#else
+    (void)joint;
+    (void)target_nm;
+    (void)dt;
+    return 0.0f;
+#endif
+}
 
 /* Arm_PC_Control_Enter() —— 进入 PC 模式时的一次性复位
  * 参数/返回：无
@@ -1172,6 +1223,11 @@ void Arm_PC_Control_Enter(void)
 {
     pc_phase = PC_READ_ONLY;
     pc_last_ms = xTaskGetTickCount()*portTICK_PERIOD_MS; // 记录时间基准：下一拍的 dt 从这里起算
+    for (uint8_t i = 0U; i < 6U; ++i)
+    {
+        pc_torque_ff_applied[i] = 0.0f;
+        arm_joint_control[i]->torque = 0.0f;
+    }
 }
 
 /* Arm_PC_Control() —— 上位机（ROS 2 / MoveIt）控制
@@ -1187,8 +1243,9 @@ void Arm_PC_Control(void)
 	static float hold_position[7]; // 首次失效时锁存的保持位置
 	uint8_t got_target;
     float vmax[7];
+    float torque_ff_nm[7];
 
-    got_target = Arm_USB_Get_PC_Command(pc_target, vmax);
+	got_target = Arm_USB_Get_PC_Command_FF(pc_target, vmax, torque_ff_nm);
     uint32_t now_ms = xTaskGetTickCount()*portTICK_PERIOD_MS;
     float dt = (float)(now_ms-pc_last_ms)*0.001f;
     pc_last_ms = now_ms;
@@ -1196,10 +1253,36 @@ void Arm_PC_Control(void)
     {
         arm_joint_control[joint]->torque = 0.0f;
     }
-    if (!got_target && pc_phase == PC_READ_ONLY)
+    if (!got_target)
     {
+        for (uint8_t joint = 0; joint < 6U; ++joint) pc_torque_ff_applied[joint] = 0.0f;
+    }
+    if (!got_target && Arm_USB_PC_ReleaseRequested())
+    {
+        /* Controller deactivation explicitly releases PC holding torque. */
+        pc_phase = PC_READ_ONLY;
         Arm_Powerless();
         return;
+    }
+    if (!got_target && pc_phase == PC_READ_ONLY)
+    {
+        if (!Arm_USB_PC_Enabled())
+        {
+            Arm_Powerless();
+            return;
+        }
+
+        /* ENABLE precedes the first POSITION_CMD. Establish a hold at the
+         * measured pose now, so receiving the first target does not switch
+         * all joints directly from zero gains to tracking gains. */
+        hold_position[0] = ArmData.J1.position;
+        hold_position[1] = ArmData.J2.position;
+        hold_position[2] = ArmData.J3.position;
+        hold_position[3] = ArmData.J4.position;
+        hold_position[4] = ArmData.J5.position;
+        hold_position[5] = ArmData.J6.position;
+        hold_position[6] = ArmData.Grip.position;
+        pc_phase = PC_HOLDING;
     }
 
 	/* 设置正常 PID 增益。 */
@@ -1225,6 +1308,11 @@ void Arm_PC_Control(void)
         }
 		/* 目标有效：跟随 PC 指令 */
 		pc_phase = PC_TRACKING;
+		for (uint8_t joint = 0U; joint < 6U; ++joint)
+		{
+		    arm_joint_control[joint]->torque =
+		        Arm_PC_Torque_FF_Step(joint, torque_ff_nm[joint], dt);
+		}
 		ArmData.J1.send_set = pc_target[0]; // 直接赋 send_set：插补已在上面的 Arm_Motion_Step 完成，这里不再走 arm_ramp
 		ArmData.J2.send_set = pc_target[1];
 		ArmData.J3.send_set = pc_target[2];

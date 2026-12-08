@@ -62,6 +62,14 @@ void Arm_PC_Control(void) {}
 void Arm_L_Init(void) {}
 void data_updata(void) {
     uint8_t right=2, left=1;
+    if (!strcmp(scenario,"pc_exit")) {
+        right = loops < 6 ? 1 : 2;
+        left = 1;
+        if (loops >= 6 && loops <= 8) {
+            for (unsigned joint = 0; joint < 6; ++joint)
+                arm_joint_control[joint]->torque = 0.1f;
+        }
+    }
     if (!strcmp(scenario,"bus_hold") || !strcmp(scenario,"explicit") || !strcmp(scenario,"reconnect")) {
         if (loops>=4) arm_output_diag.bus_inhibit=1;
     }
@@ -76,11 +84,18 @@ void data_updata(void) {
     ArmData.ArmMode=GetArmMode();
 }
 void vTaskDelayUntil(TickType_t *t,TickType_t n) {
-    if (loops==3 && strcmp(scenario,"grip_retry") && strcmp(scenario,"unready")) {
+    if (loops==3 && strcmp(scenario,"grip_retry") && strcmp(scenario,"unready") &&
+        strcmp(scenario,"pc_exit")) {
         assert(captured.kp[1]>0);
         assert(fabsf(captured.pos[1]+1.5f)<1e-5f);
     }
     if (!strcmp(scenario,"grip_retry") && loops==5) assert(captured.torque[6]>0);
+    if (!strcmp(scenario,"pc_exit") && loops==7) {
+        for(unsigned j=0;j<6;j++) assert(fabsf(captured.torque[j]-0.1f)<1e-6f);
+    }
+    if (!strcmp(scenario,"pc_exit") && loops==8) {
+        for(unsigned j=0;j<6;j++) assert(captured.torque[j]==0.0f);
+    }
     if ((arm_output_diag.bus_inhibit || !RCData.rc.s[0] || RCData.rc.s[0]>3) && loops>=4) {
         for(unsigned j=0;j<7;j++) assert(captured.kp[j]==0 && captured.kd[j]==0 && captured.torque[j]==0);
     }

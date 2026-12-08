@@ -18,13 +18,14 @@
 #include "Arm_L_task.h"
 #include "can_bsp.h"
 #include "task.h"
-#include "MiniPC.h"
+#include "Minipc.h"
 #include "Arm_USB_task.h"
 #include "arm_usb_protocol.h"
 #include "ring_buffer.h"
 #include "arm_output.h"
 #include "can_health.h"
 #include "motor_encoding.h"
+#include "arm_torque_ff_config.h"
 
 /* ------------------------------------------------------------ fakes */
 
@@ -232,6 +233,7 @@ static uint16_t host_pos_cmd_at(uint8_t *dst, const float rad[7], uint16_t valid
     {
         put32(&pl[8 + 4 * i], (int32_t)lroundf(rad[i] * 1e6f));
     }
+    put32(&pl[64], 125);  /* V3 J1 torque feed-forward: 0.125 N.m */
     return host_frame(dst, ARM_MSG_POSITION_CMD, pl, sizeof(pl));
 }
 
@@ -364,6 +366,9 @@ int main(int argc, char **argv)
     /* 2. POSITION_CMD before ENABLE is refused. */
     send_pos(ok_pos, 100);
     o = step(10);
+    if (!(o.acks == 1 && o.ack_result[0] == ARM_ACK_NOT_ENABLED))
+        printf("pre-enable command acks=%u result=%u expected=%u\n", o.acks,
+               o.ack_result[0], ARM_ACK_NOT_ENABLED);
     CHECK(o.acks == 1 && o.ack_result[0] == ARM_ACK_NOT_ENABLED, "NOT_ENABLED ack");
 
     /* 3. ENABLE refused while Arm_L_Init is running, or a joint is silent. */
@@ -382,6 +387,7 @@ int main(int argc, char **argv)
     send_enable(1);
     o = step(10);
     CHECK(o.acks == 1 && o.ack_type[0] == ARM_MSG_ENABLE && o.ack_result[0] == ARM_ACK_OK, "ENABLE ack");
+    CHECK(!Arm_USB_PC_ReleaseRequested(), "successful ENABLE clears explicit torque release");
     CHECK(o.faults == 1 && o.fault_frame_code == 0, "FAULT frame reports cleared faults");
     CHECK(o.sys_state == ARM_SYS_ENABLED, "ENABLED, got %d", o.sys_state);
 
@@ -390,6 +396,17 @@ int main(int argc, char **argv)
     o = step(10);
     CHECK(o.acks == 0 && o.sys_state == ARM_SYS_RUNNING, "accepted, RUNNING");
     CHECK(Arm_USB_Get_PC_Target(got) && same(got, ok_pos), "target matches the command");
+    float pc_vmax[7], pc_torque_ff[7];
+    CHECK(Arm_USB_Get_PC_Command_FF(got, pc_vmax, pc_torque_ff), "V3 command snapshot readable");
+#if PC_TORQUE_FF_ENABLE
+    CHECK(fabsf(pc_torque_ff[0] - 0.125f) < 1e-6f, "V3 torque feed-forward decoded in N.m");
+#else
+    CHECK(pc_torque_ff[0] == 0.0f, "torque gate disabled by default");
+#endif
+    for (int i = 1; i < 7; ++i)
+    {
+        CHECK(pc_torque_ff[i] == 0.0f, "unused torque fields are zero");
+    }
 
     /* 6. Replayed old command (older timestamp, new sequence) is STALE. */
     uint32_t old_ts = host_last_ts;
@@ -475,7 +492,7 @@ int main(int argc, char **argv)
         push(&frame[i], 1);
         if (i % 7U == 0U)
         {
-            (void)step(1);
+            (void)step(0);  /* split the stream without simulating a 20 ms bus stall */
         }
     }
     o = step(25);
@@ -529,7 +546,20 @@ int main(int argc, char **argv)
     send_simple(ARM_MSG_STOP, 0, 0);
     o = step(10);
     CHECK(o.acks == 1 && o.ack_type[0] == ARM_MSG_STOP && !Arm_USB_PC_Enabled() &&
-          !Arm_USB_Get_PC_Target(got) && o.sys_state == ARM_SYS_IDLE, "STOP -> IDLE");
+          !Arm_USB_Get_PC_Target(got) && o.sys_state == ARM_SYS_IDLE &&
+          !Arm_USB_PC_ReleaseRequested(), "STOP -> IDLE while preserving hold behavior");
+
+    /* Explicit ENABLE=0 requests zero-gain release, unlike link faults that
+       retain the existing hold-position safety behavior. */
+    fresh_enabled_session();
+    send_enable(0);
+    o = step(10);
+    CHECK(!Arm_USB_PC_Enabled() && Arm_USB_PC_ReleaseRequested(),
+          "ENABLE=0 requests PC torque release");
+    send_enable(1);
+    (void)step(10);
+    CHECK(Arm_USB_PC_Enabled() && !Arm_USB_PC_ReleaseRequested(),
+          "new ENABLE rearms PC torque control");
 
     /* 15. Review issue 1: ENABLE + POSITION_CMD still queued when the
           session ends must not re-enable within the same task step. */
@@ -667,6 +697,13 @@ int main(int argc, char **argv)
     for (int j=0; j<7; ++j) put32(limit_payload+8+4*j, (int32_t)lroundf(ok_pos[j]*1e6f));
     limit_payload[4]=100; limit_payload[6]=1;
     put32(limit_payload, (int32_t)host_now());
+    put32(limit_payload + 88, 1);
+    send_simple(ARM_MSG_POSITION_CMD, limit_payload, sizeof(limit_payload));
+    o = step(10);
+    CHECK(o.acks == 1 && o.ack_result[0] == ARM_ACK_BAD_VALUE,
+          "joint8 torque feed-forward must be zero");
+    put32(limit_payload + 88, 0);
+    put32(limit_payload, (int32_t)host_now());
     put32(limit_payload+36, 100000);
     put32(limit_payload+40, 2000000);
     send_simple(ARM_MSG_POSITION_CMD,limit_payload,sizeof(limit_payload));
@@ -681,6 +718,20 @@ int main(int argc, char **argv)
     CHECK(o.acks==1 && o.ack_result[0]==ARM_ACK_BAD_VALUE,"negative limit rejected");
     CHECK(Arm_USB_Get_PC_Command(got,limits) && fabsf(limits[0]-0.1f)<1e-6f,
           "rejected limit did not overwrite command");
+
+#if PC_TORQUE_FF_ENABLE
+    /* An over-limit V3 torque rejects the complete command without changing the target. */
+    put32(limit_payload, (int32_t)host_now());
+    put32(limit_payload + 36, 0);
+    put32(limit_payload + 40, 0);
+    put32(limit_payload + 64, 1000000);
+    send_simple(ARM_MSG_POSITION_CMD, limit_payload, sizeof(limit_payload));
+    o = step(10);
+    CHECK(o.acks == 1 && o.ack_result[0] == ARM_ACK_OUT_OF_RANGE,
+          "over-limit torque rejected");
+    CHECK(Arm_USB_Get_PC_Command(got, limits) && same(got, ok_pos),
+          "over-limit torque did not partially replace the position target");
+#endif
 
     /* 20. Replay frames built by Python in a fresh session. */
     char path[512];
@@ -697,13 +748,15 @@ int main(int argc, char **argv)
         usb_plug();
         (void)step(10);
         uint32_t mark = sent_len;
-        for (size_t i = 0; i < n; i += 5)
+        for (size_t i = 0; i < n; i += 32)
         {
-            push(&host[i], (uint32_t)((n - i) < 5 ? (n - i) : 5));
+            push(&host[i], (uint32_t)((n - i) < 32 ? (n - i) : 32));
             (void)step(1);
         }
-        (void)step(10);
+        (void)step(25);  /* allow resynchronization past the deliberate false SOF */
         bool fresh = Arm_USB_Get_PC_Target(got);
+        float replay_vmax[7], replay_torque_ff[7];
+        bool command_fresh = Arm_USB_Get_PC_Command_FF(got, replay_vmax, replay_torque_ff);
         (void)step(10);
         write_file(dir, "cross_out.bin", &sent[mark], sent_len - mark);
 
@@ -715,6 +768,17 @@ int main(int argc, char **argv)
             for (int i = 0; i < 7; i++)
             {
                 fprintf(tf, " %.7f", fresh ? got[i] : 0.0f);
+            }
+            fprintf(tf, "\n");
+            fclose(tf);
+        }
+        snprintf(path, sizeof(path), "%s/cross_torque.txt", dir);
+        tf = fopen(path, "w");
+        if (tf)
+        {
+            for (int i = 0; i < 7; i++)
+            {
+                fprintf(tf, "%s%.7f", i ? " " : "", command_fresh ? replay_torque_ff[i] : 0.0f);
             }
             fprintf(tf, "\n");
             fclose(tf);

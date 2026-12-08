@@ -50,8 +50,8 @@
 #define J1_PID_KD 4.0f		//J1 KD
 #define J2_PID_KP 700.0f	//J2 KP
 #define J2_PID_KD 10.0f		//J2 KD
-#define J3_PID_KP 165.0f	//J3 KP 200
-#define J3_PID_KD 4.0f		//J3 KD
+#define J3_PID_KP 200.0f	//J3 KP 200
+#define J3_PID_KD 5.0f		//J3 KD
 #define J4_PID_KP 32.0f		//J4 KP
 #define J4_PID_KD 0.5f		//J4 KD
 #define J5_PID_KP 40.0f		//J5 KP

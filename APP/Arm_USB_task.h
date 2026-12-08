@@ -35,8 +35,8 @@
  *   300 ms 无有效帧        -> 断开 PC 控制 + ARM_FAULT_LINK_TIMEOUT
  *   关节反馈 100 ms 未更新  -> 断开 + ARM_FAULT_FEEDBACK_LOST
  *   USB 会话结束 / 挂起     -> 断开 + ARM_FAULT_USB_DISCONNECT
- * 故障位锁存到下一次成功 ENABLE；断开只清使能与目标，关节位置由 Arm_L_Task
- * 保持，不会掉力。
+ * 故障位锁存到下一次成功 ENABLE；链路故障只清使能与目标，关节位置由
+ * Arm_L_Task 保持。主机显式 ENABLE=0 会单独请求撤掉 PC 模式保持力。
  */
 
 #ifndef __ARM_USB_TASK_H
@@ -102,6 +102,10 @@ void Arm_USB_RxPush(const uint8_t *data, uint32_t len);
 /* 查询 PC 控制是否使能（使能 + 会话一致 + 未挂起），给 Arm_L_Task 用。 */
 uint8_t Arm_USB_PC_Enabled(void);
 
+/* 主机显式发送 ENABLE=0 时置位。PC 模式用它区分操作者停用与链路故障，
+   前者撤掉保持力，后者继续原有位置保持保护。新 ENABLE 清除此状态。 */
+uint8_t Arm_USB_PC_ReleaseRequested(void);
+
 /* Arm_L_Task left ARM_MODE_PC_CONTROL (RC switch moved): drop the enable and
    the command, so re-entering the mode needs a new ENABLE from the host.
    Task context. */
@@ -116,5 +120,11 @@ uint8_t Arm_USB_Get_PC_Target(float target_rad[ARM_PROTO_JOINT_NUM]);
 
 /* 同上，另外输出每关节速度上限（rad/s）；vmax 可为 NULL。 */
 uint8_t Arm_USB_Get_PC_Command(float target_rad[ARM_PROTO_JOINT_NUM], float vmax[ARM_PROTO_JOINT_NUM]);
+
+/* 原子读取位置、速度与电机侧力矩前馈（N.m）。torque_ff_nm 可为 NULL，
+   返回 0 时 torque_ff_nm 会被清零，避免调用者误用上一次的前馈值。 */
+uint8_t Arm_USB_Get_PC_Command_FF(float target_rad[ARM_PROTO_JOINT_NUM],
+                                  float vmax[ARM_PROTO_JOINT_NUM],
+                                  float torque_ff_nm[ARM_PROTO_JOINT_NUM]);
 
 #endif /* __ARM_USB_TASK_H */

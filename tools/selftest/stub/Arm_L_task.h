@@ -24,6 +24,7 @@ typedef struct
     fp32 Key_Control_Value;
     fp32 Kp;
     fp32 Kd;
+    fp32 torque;
 } DM_contorl_t;
 
 typedef struct
@@ -37,7 +38,7 @@ typedef struct
 
 /* Position of ARM_MODE_PC_CONTROL in the real Arm_mode_t; run_selftest.py
    checks it against APP/Arm_L_task.h. */
-#define ARM_MODE_PC_CONTROL 10
+#define ARM_MODE_PC_CONTROL 9
 
 extern ArmData_t ArmData;
 extern volatile uint8_t Arm_L_Ready;

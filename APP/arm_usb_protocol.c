@@ -174,7 +174,7 @@ uint16_t arm_proto_encode_state(uint8_t *dst, const ArmStatePayload_t *s)
     return o;   /* ARM_STATE_PAYLOAD_SIZE */
 }
 
-/* 解码 POSITION_CMD 载荷（64 B）。
+/* 解码 POSITION_CMD 载荷（92 B）。
    参数：src 载荷起点；cmd 输出结构体。
    不校验数值范围与使能合法性 —— 越限需要整条指令一起判，放在业务层做。 */
 void arm_proto_decode_position_cmd(const uint8_t *src, ArmPositionCommand_t *cmd)
@@ -192,10 +192,15 @@ void arm_proto_decode_position_cmd(const uint8_t *src, ArmPositionCommand_t *cmd
     {
         cmd->position_urad[i] = (int32_t)get_u32(&src[o]);
     }
-    /* 偏移 36..63：7 × i32 速度上限（µrad/s），当前保留但已参与校验。 */
+    /* 偏移 36..63：7 × i32 速度上限（µrad/s）。 */
     for (uint8_t i = 0; i < ARM_PROTO_JOINT_NUM; i++, o += 4U)
     {
         cmd->velocity_limit_urad_s[i] = (int32_t)get_u32(&src[o]);
+    }
+    /* 偏移 64..91：7 × i32 电机侧力矩前馈（mN·m）。 */
+    for (uint8_t i = 0; i < ARM_PROTO_JOINT_NUM; i++, o += 4U)
+    {
+        cmd->torque_ff_mNm[i] = (int32_t)get_u32(&src[o]);
     }
 }
 

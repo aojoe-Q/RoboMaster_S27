@@ -1,4 +1,4 @@
-"""Host side of the arm USB CDC protocol v2 (mirror of APP/arm_usb_protocol.h).
+"""Host side of the arm USB CDC protocol v3 (mirror of APP/arm_usb_protocol.h).
 
 Frame, all little endian:
 
@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Sequence
 
 SOF = 0xA5
-VERSION = 0x02
+VERSION = 0x03
 HEADER_SIZE = 10
 CRC_SIZE = 2
 OVERHEAD = HEADER_SIZE + CRC_SIZE
@@ -78,16 +78,15 @@ FEEDBACK_AGE_NEVER = 0xFFFF
 # Arm_mode_t order in APP/Arm_L_task.h
 ARM_MODE_NAMES = (
     "MOVEMENT_J1_J4", "MOVEMENT_J5_GRIP", "KEY_CONTROL", "RETURN_INITIAL",
-    "CHASSIS_KEEP", "POWERLESS", "TAKE_WATER", "PASS_WATER", "RESET", "TAKE_GRIP",
-    "PC_CONTROL",
+    "CHASSIS_KEEP", "POWERLESS", "TAKE_POSE_1", "TAKE_POSE_2", "RESET", "PC_CONTROL",
 )
-ARM_MODE_PC_CONTROL = 10
+ARM_MODE_PC_CONTROL = 9
 
 _STATE_FMT = "<IBBHBBH7H7i7i7i7i"
-_POS_CMD_FMT = "<IHBB7i7i"
+_POS_CMD_FMT = "<IHBB7i7i7i"
 STATE_PAYLOAD_SIZE = struct.calcsize(_STATE_FMT)       # 138
-POS_CMD_PAYLOAD_SIZE = struct.calcsize(_POS_CMD_FMT)   # 64
-assert STATE_PAYLOAD_SIZE == 138 and POS_CMD_PAYLOAD_SIZE == 64
+POS_CMD_PAYLOAD_SIZE = struct.calcsize(_POS_CMD_FMT)   # 92
+assert STATE_PAYLOAD_SIZE == 138 and POS_CMD_PAYLOAD_SIZE == 92
 
 URAD_PER_RAD = 1_000_000.0
 MNM_PER_NM = 1000.0
@@ -262,20 +261,27 @@ class PositionCommand:
     enable: int
     position: List[float]
     velocity_limit: List[float]
+    torque_ff_mnm: List[int]
 
 
 def encode_position_cmd(positions_rad: Sequence[float], valid_time_ms: int = 100,
                         enable: bool = True, command_timestamp_ms: int = 0,
-                        velocity_limit_rad_s: Optional[Sequence[float]] = None) -> bytes:
+                        velocity_limit_rad_s: Optional[Sequence[float]] = None,
+                        torque_ff_mnm: Optional[Sequence[int]] = None) -> bytes:
     if len(positions_rad) != JOINT_NUM:
         raise ProtocolError("need %d joint positions, got %d" % (JOINT_NUM, len(positions_rad)))
     limits = [0.0] * JOINT_NUM if velocity_limit_rad_s is None else velocity_limit_rad_s
     if len(limits) != JOINT_NUM or any(v < 0 for v in limits):
         raise ProtocolError("need seven nonnegative velocity limits; 0 uses firmware default")
+    torques = [0] * JOINT_NUM if torque_ff_mnm is None else torque_ff_mnm
+    if len(torques) != JOINT_NUM or any(v < -(2**31) or v > 2**31 - 1 for v in torques):
+        raise ProtocolError("need seven int32 torque feed-forward values in mN.m")
+    if torques[6] != 0:
+        raise ProtocolError("joint8 torque feed-forward must be zero")
     return struct.pack(_POS_CMD_FMT, command_timestamp_ms & 0xFFFFFFFF, valid_time_ms,
                        1 if enable else 0, 0,
                        *[rad_to_urad(p) for p in positions_rad],
-                       *[rad_to_urad(v) for v in limits])
+                       *[rad_to_urad(v) for v in limits], *torques)
 
 
 def decode_position_cmd(payload: bytes) -> PositionCommand:
@@ -283,7 +289,7 @@ def decode_position_cmd(payload: bytes) -> PositionCommand:
         raise ProtocolError("POSITION_CMD payload is %d bytes" % len(payload))
     v = struct.unpack(_POS_CMD_FMT, payload)
     return PositionCommand(v[0], v[1], v[2], [urad_to_rad(x) for x in v[4:11]],
-                           [urad_to_rad(x) for x in v[11:18]])
+                           [urad_to_rad(x) for x in v[11:18]], list(v[18:25]))
 
 
 def encode_enable(enable: bool) -> bytes:
@@ -369,10 +375,12 @@ class HostEncoder:
         return self.frame(MSG_HEARTBEAT)
 
     def position(self, positions_rad: Sequence[float], valid_time_ms: int = 100,
-                 enable: bool = True, velocity_limit_rad_s: Optional[Sequence[float]] = None) -> bytes:
+                 enable: bool = True, velocity_limit_rad_s: Optional[Sequence[float]] = None,
+                 torque_ff_mnm: Optional[Sequence[int]] = None) -> bytes:
         ts = self._cmd_timestamp()
         return self.frame(MSG_POSITION_CMD,
-                          encode_position_cmd(positions_rad, valid_time_ms, enable, ts, velocity_limit_rad_s), ts)
+                          encode_position_cmd(positions_rad, valid_time_ms, enable, ts,
+                                              velocity_limit_rad_s, torque_ff_mnm), ts)
 
 
 def decode_diagnostic(payload: bytes) -> dict:
