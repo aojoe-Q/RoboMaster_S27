@@ -57,6 +57,7 @@ extern FDCAN_HandleTypeDef hfdcan1,hfdcan2,hfdcan3;
 #define FDCAN_RX_FIFO1 1U
 #define FDCAN_PSR_BO 1U
 #define FDCAN_PSR_EP 2U
+#define FDCAN_PSR_EW 4U
 #define FDCAN_CCCR_INIT 1U
 #define P_MIN -12.5f
 #define P_MAX 12.5f

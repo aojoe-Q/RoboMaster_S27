@@ -11,8 +11,8 @@
 #define CAN_HEALTH_H
 #include <stdint.h>
 #define CAN_HEALTH_BUSOFF 1U // bit0：总线进入 bus-off
-#define CAN_HEALTH_WARNING 2U // bit1：错误计数越过告警阈值
-#define CAN_HEALTH_PASSIVE 4U // bit2：错误被动（error passive）状态
+#define CAN_HEALTH_WARNING 2U // bit1：当前错误告警，随健康采样刷新
+#define CAN_HEALTH_PASSIVE 4U // bit2：当前错误被动状态，随健康采样刷新
 #define CAN_HEALTH_RECOVERY_LIMIT 8U // bit3：自动恢复尝试次数已达上限
 #define CAN_HEALTH_RECOVERY_TIMEOUT 16U // bit4：恢复过程超时
 #define CAN_HEALTH_HAL_ERROR 32U // bit5：HAL/驱动层报错

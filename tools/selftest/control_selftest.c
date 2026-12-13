@@ -14,6 +14,7 @@
 #define assert(c) do { if (!(c)) { fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#c); exit(1); } } while(0)
 
 static Registers regs[3];
+static FDCAN_ErrorCountersTypeDef counters[3];
 FDCAN_HandleTypeDef hfdcan1={&regs[0]},hfdcan2={&regs[1]},hfdcan3={&regs[2]};
 joint_motor_measure_t joint_L_motor[7];
 static uint32_t now, free_slots=8U, sends[7], enables[7], total, rx_count[3], decoded[3];
@@ -77,7 +78,7 @@ HAL_StatusTypeDef HAL_FDCAN_GetRxMessage(FDCAN_HandleTypeDef *h,uint32_t f,FDCAN
 void APP_CAN_RxHandler(FDCAN_HandleTypeDef *h,uint32_t id,uint8_t *d,uint32_t tick)
 { assert(id==1 && d[0]==17 && tick==now); decoded[bus(h)]++; }
 HAL_StatusTypeDef HAL_FDCAN_GetErrorCounters(FDCAN_HandleTypeDef *h,FDCAN_ErrorCountersTypeDef *ec)
-{ (void)h;ec->TxErrorCnt=0;ec->RxErrorCnt=0;return HAL_OK; }
+{ *ec=counters[bus(h)];return HAL_OK; }
 HAL_StatusTypeDef HAL_FDCAN_AbortTxRequest(FDCAN_HandleTypeDef *h,uint32_t mask)
 { if (!cancel_stuck) h->Instance->TXBRP&=~mask;return HAL_OK; }
 static void feedback(unsigned j) {
@@ -173,6 +174,20 @@ static void fifo(void) {
 }
 static void bus_test(void) {
     boot();
+    counters[0].TxErrorCnt=96;
+    regs[0].PSR=FDCAN_PSR_EP | FDCAN_PSR_EW;
+    BSP_CAN_HealthStep(now);
+    assert(can_health[0].flags==(CAN_HEALTH_WARNING | CAN_HEALTH_PASSIVE));
+    regs[0].PSR=0;
+    BSP_CAN_HealthStep(now);
+    assert(can_health[0].flags==CAN_HEALTH_WARNING);
+    counters[0].TxErrorCnt=0;
+    BSP_CAN_HealthStep(now);
+    assert(can_health[0].flags==0 && can_health[0].tec==0);
+    regs[0].PSR=FDCAN_PSR_EW | FDCAN_PSR_EP;
+    BSP_CAN_HealthStep(now);
+    assert(can_health[0].flags==(CAN_HEALTH_WARNING | CAN_HEALTH_PASSIVE));
+    regs[0].PSR=0;
     for (unsigned attempt=0;attempt<4;attempt++) {
         /* A request queued before this fault cannot authorize its new epoch. */
         Arm_Output_RequestRetry();
@@ -187,6 +202,9 @@ static void bus_test(void) {
         assert(!arm_output_diag.bus_inhibit);
     }
     assert(can_health[0].busoff_count==4 && can_health[0].recovery_count==3);
+    BSP_CAN_HealthStep(now);
+    assert(can_health[0].blocked && (can_health[0].flags & CAN_HEALTH_RECOVERY_LIMIT));
+    assert(can_health[0].flags & CAN_HEALTH_BUSOFF);
     /* Pending cancellation timeout must fail closed, not replay targets. */
     regs[1].PSR=FDCAN_PSR_BO;regs[1].CCCR=FDCAN_CCCR_INIT;regs[1].TXBRP=1;
     cancel_stuck=1;BSP_CAN_HealthStep(now);BSP_CAN_HealthStep(now+1001);

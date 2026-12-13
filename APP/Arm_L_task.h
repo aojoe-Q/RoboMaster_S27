@@ -28,12 +28,12 @@
  */
 #define J1_Max_position 2.25446674f
 #define J1_Min_position -2.23882553f
-#define J2_Max_position 0.015f
+#define J2_Max_position 0.025f
 #define J2_Min_position -2.05669899f
-#define J3_Max_position 0.015f
+#define J3_Max_position 0.020f
 #define J3_Min_position -3.00016972f
 #define J4_Max_position 3.00567291f
-#define J4_Min_position -0.015f
+#define J4_Min_position -0.020f
 #define J5_Max_position 1.40938965f
 #define J5_Min_position -0.914316101f
 #define J6_Max_position 1.089656677f

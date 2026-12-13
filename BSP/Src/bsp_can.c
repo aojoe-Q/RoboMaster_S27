@@ -222,8 +222,12 @@ void BSP_CAN_HealthStep(uint32_t now)
         if (HAL_FDCAN_GetErrorCounters(h, &ec) == HAL_OK) {
             can_health[i].tec = (uint8_t)ec.TxErrorCnt;  // TEC/REC 错误计数
             can_health[i].rec = (uint8_t)ec.RxErrorCnt;
-            if (ec.TxErrorCnt >= 96U || ec.RxErrorCnt >= 96U) can_health[i].flags |= CAN_HEALTH_WARNING;  // >=96 进入 warning，置健康标志
-            if (h->Instance->PSR & FDCAN_PSR_EP) can_health[i].flags |= CAN_HEALTH_PASSIVE;  // 错误被动（EP）标志
+            const uint32_t psr = h->Instance->PSR;
+            uint32_t flags = can_health[i].flags & ~(CAN_HEALTH_WARNING | CAN_HEALTH_PASSIVE);
+            if ((psr & FDCAN_PSR_EW) || ec.TxErrorCnt >= 96U || ec.RxErrorCnt >= 96U)
+                flags |= CAN_HEALTH_WARNING;
+            if (psr & FDCAN_PSR_EP) flags |= CAN_HEALTH_PASSIVE;
+            can_health[i].flags = flags;
         }
         if (now - window_start[i] >= 60000U) { window_start[i] = now; attempts[i] = 0U; }  // 60 s 统计窗口到期，清零尝试次数
         if (recovery_phase[i] == 0U && (busoff_event[i] || (h->Instance->PSR & FDCAN_PSR_BO))) {  // 空闲态检测 bus-off 事件或硬件 BO 标志
